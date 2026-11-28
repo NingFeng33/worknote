@@ -55,6 +55,7 @@ enables Tab completion of your existing tags.
 | `note table tag: Server list` | Build a table: columns first, then one row per line (comma or tab separated) |
 | `note pic path/to/img.png tag: caption` | Copy a picture into `worknotes/assets` and link it |
 | `note pic --clip tag: caption` | Use the picture on the clipboard |
+| `note --pic [WORDS]` | List picture notes, pick one, open it in your image viewer (`-g` = all notebooks) |
 | `note --import [FILE]` | Add many `tag: text -- desc` lines at once (from the clipboard if no file) |
 
 Notes without a tag go into an `inbox` section. Tags are case-insensitive.

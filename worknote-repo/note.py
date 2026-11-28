@@ -13,6 +13,7 @@ Add notes
   note table sel/info: Server list                build a table row by row
   note pic C:\\path\\diagram.png sel: Wiring        copy a picture in and link it
   note pic --clip sel: Wiring                     picture from the clipboard
+  note --pic [WORDS] [-g] list pictures (matching WORDS), pick one, open it in your viewer
   note --import [FILE]    add many "tag: text -- desc" lines at once (default: clipboard)
 
 Read / search
@@ -61,7 +62,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SUFFIX = "_WorkNote.md"
 INBOX = "inbox"
 CONFIG_PATH = Path.home() / ".worknote.json"
@@ -403,18 +404,29 @@ BOLD = re.compile(r"\*\*([^*]+)\*\*")
 IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
 
+def pic_path(p):
+    return p if re.match(r"^[a-z]+://", p) else str((notes_dir() / p).resolve())
+
+
+def link(target, text=None):
+    """Ctrl+click-able hyperlink (OSC 8) in terminals that support it, e.g. Windows Terminal."""
+    text = text or target
+    if not USE_COLOR:
+        return text
+    uri = target if re.match(r"^[a-z]+://", target) else Path(target).as_uri()
+    return f"\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\"
+
+
 def paint(line, terms=None):
     m = re.match(r"^(\s*)[-*] (.*)$", line)
     indent, body = (m.group(1), m.group(2)) if m else ("", line)
     bullet = col("2", "• ") if m else ""
 
     def img(mm):
-        p = mm.group(2)
-        full = p if re.match(r"^[a-z]+://", p) else str((notes_dir() / p).resolve())
-        return col("36", f"[pic] {mm.group(1)}") + col("2", f"  {full}")
+        return col("36", f"[pic] {mm.group(1)}") + "  " + col("2", link(pic_path(mm.group(2))))
 
     if terms:
-        body = IMAGE.sub(lambda mm: f"[pic] {mm.group(1)}  {(notes_dir() / mm.group(2)).resolve()}", body)
+        body = IMAGE.sub(lambda mm: f"[pic] {mm.group(1)}  {pic_path(mm.group(2))}", body)
         pat = re.compile("|".join(re.escape(t) for t in terms), re.I)
         body = pat.sub(lambda mm: col("1;33", mm.group(0)), body)
     else:
@@ -426,7 +438,7 @@ def paint(line, terms=None):
     return "  " + indent + bullet + body
 
 
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
+ANSI = re.compile(r"\x1b\[[0-9;]*m|\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)")
 
 
 def char_width(ch):
@@ -459,7 +471,7 @@ def wrap_display(s):
         hang = 4
 
     # split into tokens: ANSI codes (zero width), runs of spaces, and words
-    tokens = re.findall(r"\x1b\[[0-9;]*m|[ ]+|[^ \x1b]+", s)
+    tokens = re.findall(r"\x1b\[[0-9;]*m|\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)|[ ]+|[^ \x1b]+", s)
     lines, cur, cur_w = [], "", 0
     pending_space = ""
     for tok in tokens:
@@ -997,6 +1009,58 @@ def cmd_import(args, nbname):
     after_change(f"import: {added} note(s) into {nb.name}")
 
 
+def open_file(path):
+    try:
+        if os.name == "nt":
+            os.startfile(path)  # default image viewer
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            print(col("2", "  (no desktop here to open it; path above)"))
+            return
+        ok(f"Opened {Path(path).name}")
+    except OSError as e:
+        warn(f"Could not open it: {e}")
+
+
+def cmd_pic_open(terms, nbname, everywhere):
+    terms = [t.lower() for t in terms if t.strip()]
+    paths = all_notebook_paths() if everywhere else [notebook_path(nbname)]
+    pics = []  # (notebook, tag, caption, full path)
+    for p in paths:
+        if not p.exists():
+            continue
+        nb = Notebook(p)
+        for tag, entries in nb.ordered():
+            for e in entries:
+                text = "\n".join(e)
+                found = IMAGE.findall(text)
+                if found and all(t in (tag + "\n" + text).lower() for t in terms):
+                    pics += [(nb.name, tag, cap, pic_path(src)) for cap, src in found]
+    if not pics:
+        die("No pictures found" + ("" if everywhere else " (add -g to look in all notebooks)") + ".")
+    for i, (nbn, tag, cap, full) in enumerate(pics, 1):
+        missing = "" if re.match(r"^[a-z]+://", full) or Path(full).exists() else col("33", "  (file missing)")
+        print(col("1", f"[{i}] ") + col("2", f"{nbn} › ") + col("36", tag) + "  " + col("1", cap or "(no caption)") + missing)
+        print("      " + col("2", link(full)))
+    if len(pics) == 1:
+        choice = pics[0]
+    else:
+        a = ask("Number to open, Enter to cancel: ")
+        if not a or not a.strip():
+            return
+        try:
+            n = int(a.strip())
+            choice = pics[n - 1]
+            if n < 1:
+                raise IndexError
+        except (ValueError, IndexError):
+            die("Please type one of the numbers shown.")
+    open_file(choice[3])
+
+
 def cmd_rm(terms, nbname, everywhere):
     chosen = pick(terms, nbname, everywhere, "delete", many=True)
     if not chosen:
@@ -1468,7 +1532,7 @@ def main(argv):
             dispatch(argv, nbname)
 
 
-READ_ONLY = {"-h", "--help", "help", "-V", "--version", "-l", "--list", "-s", "--search",
+READ_ONLY = {"--pic", "--pics", "-h", "--help", "help", "-V", "--version", "-l", "--list", "-s", "--search",
              "-S", "-g", "-a", "--search-all", "-t", "--tag", "-T", "--tags", "-N",
              "--notebooks", "--where", "--tags-plain", "--links", "--link", "--unlink",
              "--autosync", "--default"}
@@ -1530,6 +1594,8 @@ def dispatch(argv, nbname):
         cmd_links()
     elif a == "--import":
         cmd_import(rest, nbname)
+    elif a in ("--pic", "--pics"):
+        cmd_pic_open(rest_clean, nbname, everywhere)
     elif a == "--undo":
         cmd_undo()
     elif a == "--rm":

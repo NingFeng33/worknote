@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 — 2026-11-28
+
+- `note --pic [WORDS] [-g]` lists picture notes (optionally matching WORDS), you pick one by
+  number, and it opens in your default image viewer. With a single match it opens directly.
+- Picture paths in `-l`, `-t`, `-s`, `-S` are Ctrl+click links in terminals that support
+  them (Windows Terminal, most Linux terminals).
+
 ## 1.2.0 — 2026-11-28
 
 - Autosync now runs in the background: adding a note returns immediately instead of waiting
