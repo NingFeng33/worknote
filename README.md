@@ -89,6 +89,20 @@ Notebooks live in one folder: `~/worknotes` (or `%USERPROFILE%\worknotes`). Set 
 - `note --default general` sends every note to one notebook instead. `note --default off` switches back.
 - `note -n NAME ...` uses `NAME_WorkNote.md` for a single command.
 
+### Search your other Markdown files
+
+`note -S` can also search Markdown files that `note` did not create, without moving or changing them:
+
+```powershell
+note --link C:\Users\me\Documents\Symbols.md
+note -S omega            # searches all notebooks and Symbols.md
+note --links             # list linked files
+note --unlink Symbols    # stop searching it
+```
+
+A line matches when all words appear in it or in the headings above it. Links are stored per
+machine in `~/.worknote.json`.
+
 ### Sync between machines
 
 ```bash
@@ -100,7 +114,7 @@ note --init USER@SERVER:worknotes.git
 
 # then
 note --sync              # pull + push
-note --autosync on       # push after every change
+note --autosync on       # sync in the background after every change
 ```
 
 The notes repository uses git's `union` merge for Markdown files, so notes added on two machines
