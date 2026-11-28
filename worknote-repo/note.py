@@ -39,11 +39,11 @@ Change notes
 
 Sync and setup
   note --sync             pull + push with the remote
-  note --autosync on|off  sync automatically after every note
+  note --autosync on|off  sync in the background after every change (no waiting)
   note --init USER@HOST:worknotes.git    connect the notes folder to a git remote
   note --link FILE.md     also search this Markdown file with -S (it is never changed)
   note --unlink NAME      stop searching a linked file      note --links   list them
-  note --where            show where the notes are stored
+  note --where            show where the notes are stored and the last sync result
   note --version          show the version
 """
 import base64
@@ -57,14 +57,16 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SUFFIX = "_WorkNote.md"
 INBOX = "inbox"
 CONFIG_PATH = Path.home() / ".worknote.json"
 STATE_PATH = Path.home() / ".worknote_state.json"   # undo history, per machine
+SYNC_LOG = Path.home() / ".worknote_sync.log"        # background sync results, per machine
 
 # ----------------------------------------------------------------- console --
 
@@ -659,43 +661,195 @@ def cmd_init(remote):
     ok(f"Connected to {remote} (branch {branch}). Use `note --sync` to sync.")
 
 
+class NotesLock:
+    """Exclusive lock on the notes folder, so a background sync and a new note never
+    rewrite the same file at the same time. No-op when the folder is not a git repo."""
+
+    STALE = 600  # seconds; a lock older than this is left over from a crash
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.held = False
+        git_dir = notes_dir() / ".git"
+        self.path = git_dir / "worknote.lock" if git_dir.is_dir() else None
+
+    def __enter__(self):
+        if not self.path:
+            return self
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                self.held = True
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > self.STALE:
+                        self.path.unlink()
+                        continue
+                except OSError:
+                    continue
+                if time.time() > deadline:
+                    return self
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            self.held = False
+
+
+def sync_log(msg):
+    try:
+        old = SYNC_LOG.read_text(encoding="utf-8").splitlines()[-49:] if SYNC_LOG.exists() else []
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        msg = " ".join(msg.split())[:300]
+        SYNC_LOG.write_text("\n".join(old + [f"{stamp}  {msg}"]) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def last_sync_result():
+    try:
+        lines = SYNC_LOG.read_text(encoding="utf-8").splitlines()
+        return lines[-1] if lines else None
+    except OSError:
+        return None
+
+
+def _sync_once(quiet, timeout):
+    """commit -> fetch -> merge+organize (locked) -> push. Returns (ok, message)."""
+    env = None
+    if quiet:
+        env = dict(os.environ)
+        env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=8")
+    branch = current_branch()
+    with NotesLock(timeout=120) as lk:
+        if lk.path and not lk.held:
+            return False, "notes folder busy"
+        git_commit("worknote: local changes")
+    try:
+        r = git("fetch", "-q", "origin", timeout=timeout, env=env)
+        if r.returncode != 0:
+            return False, "fetch failed: " + (r.stderr or r.stdout).strip()
+        has_remote_branch = git("rev-parse", "--verify", "-q", f"origin/{branch}").returncode == 0
+        with NotesLock(timeout=120) as lk:
+            if lk.path and not lk.held:
+                return False, "notes folder busy"
+            if has_remote_branch:
+                r = git("merge", "--no-edit", "-q", f"origin/{branch}")
+                if r.returncode != 0:
+                    git("merge", "--abort")
+                    return False, "merge failed: " + (r.stdout + r.stderr).strip()
+            if organize_all():
+                git_commit("worknote: organize")
+        r = git("push", "-q", "-u", "origin", branch, timeout=timeout, env=env)
+        if r.returncode != 0:
+            return False, "push failed: " + (r.stderr or r.stdout).strip()
+    except subprocess.TimeoutExpired:
+        return False, "timed out (server unreachable?)"
+    return True, "synced"
+
+
+def _git_dir_file(name):
+    return notes_dir() / ".git" / name
+
+
+def _claim_sync(wait):
+    """Only one sync at a time. Returns True when this process may sync."""
+    running = _git_dir_file("worknote-sync.running")
+    deadline = time.time() + wait
+    while True:
+        try:
+            fd = os.open(str(running), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - running.stat().st_mtime > 600:
+                    running.unlink()
+                    continue
+            except OSError:
+                continue
+            if time.time() > deadline:
+                return False
+            time.sleep(0.2)
+
+
+def _release_sync():
+    try:
+        _git_dir_file("worknote-sync.running").unlink()
+    except OSError:
+        pass
+
+
 def cmd_sync(quiet=False, timeout=None):
     if not has_remote():
         if quiet:
             return False
         die("Not connected yet. Run:  note --init USER@HOST:worknotes.git")
-    env = None
-    if quiet:
-        env = dict(os.environ)
-        env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=5")
-    git_commit("worknote: local changes")
-    try:
-        r = git("pull", "-q", "--no-edit", "origin", current_branch(), timeout=timeout, env=env)
-        if r.returncode != 0:
-            if quiet:
-                return False
-            die("Pull failed:\n" + (r.stdout + r.stderr).strip())
-        if organize_all():
-            git_commit("worknote: organize")
-        r = git("push", "-q", "-u", "origin", current_branch(), timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return False
-    if r.returncode != 0:
+    if not quiet and _git_dir_file("worknote-sync.running").exists():
+        print(col("2", "Waiting for the background sync to finish..."))
+    if not _claim_sync(wait=90 if not quiet else 0):
         if quiet:
-            return False
-        die("Push failed:\n" + (r.stdout + r.stderr).strip())
+            _git_dir_file("worknote-sync.again").touch()  # the running sync will go again
+            return True
+        die("Another sync is still running. Try again in a minute.")
+    try:
+        for _ in range(3):
+            try:
+                _git_dir_file("worknote-sync.again").unlink()
+            except OSError:
+                pass
+            good, msg = _sync_once(quiet, timeout)
+            if good and _git_dir_file("worknote-sync.again").exists():
+                continue  # a note was added while we synced
+            if not good and "push failed" in msg and "rejected" in msg:
+                continue  # remote moved on meanwhile; fetch and try again
+            break
+    finally:
+        _release_sync()
+    sync_log(("OK  " if good else "FAIL  ") + msg)
     if not quiet:
-        ok("Synced.")
-    return True
+        if good:
+            ok("Synced.")
+        else:
+            die("Sync " + msg)
+    return good
+
+
+def spawn_background_sync():
+    args = [sys.executable, os.path.abspath(__file__), "--bg-sync"]
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, close_fds=True)
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    try:
+        subprocess.Popen(args, **kw)
+        return True
+    except OSError:
+        return False
 
 
 def after_change(msg):
     git_commit(msg)
     if load_config().get("autosync") and has_remote():
-        if cmd_sync(quiet=True, timeout=20):
-            print(col("2", "  synced"))
+        last = last_sync_result()
+        if last and "FAIL" in last:
+            print(col("33", "  last sync failed: ") + col("2", last.split("FAIL", 1)[1].strip()[:100]))
+            print(col("2", "  (run `note --sync` to see details)"))
+        if spawn_background_sync():
+            print(col("2", "  syncing in background"))
         else:
-            print(col("2", "  (not synced: offline? run `note --sync` later)"))
+            print(col("2", "  (could not start background sync; run `note --sync` later)"))
 
 
 # ----------------------------------------------------------------- actions --
@@ -1291,15 +1445,36 @@ def main(argv):
             nbname, raw = m.group(1), m.group(2)
         else:
             nbname = default_notebook_name()
-        if raw.strip():
-            add_note(raw, nbname)
-        else:
-            prompt_mode(nbname)
+        with NotesLock(timeout=30):
+            if raw.strip():
+                add_note(raw, nbname)
+            else:
+                prompt_mode(nbname)
+        return
+
+    if argv[:1] == ["--bg-sync"]:
+        cmd_sync(quiet=True, timeout=60)
         return
 
     if len(argv) >= 2 and argv[0] in ("-n", "--notebook"):
         nbname, argv = argv[1], argv[2:]
     nbname = nbname or default_notebook_name()
+
+    first = argv[0] if argv else ""
+    if first in READ_ONLY or first.startswith("--sync") or first in ("--init", "--bg-sync"):
+        dispatch(argv, nbname)
+    else:
+        with NotesLock(timeout=30):
+            dispatch(argv, nbname)
+
+
+READ_ONLY = {"-h", "--help", "help", "-V", "--version", "-l", "--list", "-s", "--search",
+             "-S", "-g", "-a", "--search-all", "-t", "--tag", "-T", "--tags", "-N",
+             "--notebooks", "--where", "--tags-plain", "--links", "--link", "--unlink",
+             "--autosync", "--default"}
+
+
+def dispatch(argv, nbname):
 
     if not argv:
         prompt_mode(nbname)
@@ -1372,6 +1547,9 @@ def main(argv):
     elif a == "--where":
         print(notes_dir())
         print(col("2", f"notes go to: {notebook_path(nbname).name}"))
+        last = last_sync_result()
+        if last:
+            print(col("2", f"last sync: {last}"))
     elif a == "--tags-plain":
         print_tags_plain()
     elif a.startswith("-") and len(a) > 1 and not TAG_RE.match(" ".join(argv)):

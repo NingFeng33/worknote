@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 — 2026-11-28
+
+- Autosync now runs in the background: adding a note returns immediately instead of waiting
+  several seconds for the server. If a sync fails (offline, server down), the next note shows
+  a short warning and a later sync catches up; nothing is lost.
+- A lock keeps the background sync and new notes from writing the same file at the same time.
+- `note --where` shows the result of the last sync. Results are logged in `~/.worknote_sync.log`.
+
 ## 1.1.1 — 2026-11-27
 
 - Clearer `note -h`: shows the note format at the top, a new "Other notebooks" section
